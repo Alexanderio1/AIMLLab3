@@ -10,6 +10,7 @@ import seaborn as sns
 from IPython.display import display
 from scipy.cluster.hierarchy import cut_tree, dendrogram, linkage
 from scipy.io import arff
+from scipy.optimize import linear_sum_assignment
 from scipy.spatial.distance import cdist, pdist
 from scipy.stats import norm
 from sklearn.cluster import KMeans
@@ -33,6 +34,7 @@ COLORS = ("#006d77", "#bd4f22", "#7252a3")
 
 sns.set_theme(style="whitegrid", font="DejaVu Sans", rc={"figure.dpi": 105})
 pd.set_option("display.max_rows", 40)
+pd.set_option("display.max_columns", 12)
 
 
 DATA_PATH = Path("data") / "Date_Fruit_Datasets.arff"
@@ -95,7 +97,9 @@ outer_limit = q3["ASPECT_RATIO"] + 3 * iqr["ASPECT_RATIO"]
 extreme = raw["ASPECT_RATIO"].gt(outer_limit)
 clean = raw.loc[~extreme].copy()
 
-print(f"За внутренними границами хотя бы по одному признаку: {flagged.any(axis=1).sum()}")
+flagged_fruits = flagged.any(axis=1)
+print(f"За внутренними границами хотя бы по одному признаку: "
+      f"{flagged_fruits.sum()} из {len(raw)} ({flagged_fruits.mean():.1%})")
 print(f"Внешняя верхняя граница ASPECT_RATIO: {outer_limit:.4f}")
 print(f"Наблюдений выше внешней границы: {extreme.sum()}")
 display(flagged.sum().nlargest(8).rename("Выходов за внутренние границы").to_frame())
@@ -135,7 +139,7 @@ pairs.index.names = ["Признак 1", "Признак 2"]
 pairs = pairs.rename("r").to_frame()
 pairs["|r|"] = pairs["r"].abs()
 strong = pairs.loc[pairs["|r|"].ge(0.95)].sort_values("|r|", ascending=False)
-print(f"Пар с |r| ≥ 0,95: {len(strong)}")
+print(f"Пар с |r| ≥ 0,95: {len(strong)} из {len(pairs)} ({len(strong) / len(pairs):.1%})")
 display(strong.head(10).round(4))
 
 fig, ax = plt.subplots(figsize=(10.5, 9.2), layout="constrained")
@@ -177,24 +181,39 @@ ward_tree = linkage(X, method="ward")
 ward_grid = dict(zip(K_VALUES, cut_tree(ward_tree, n_clusters=list(K_VALUES)).T))
 inertia = pd.Series({k: model.inertia_ for k, model in kmeans_grid.items()}, name="Инерция")
 scaled_inertia = (inertia - inertia.iloc[-1]) / (inertia.iloc[0] - inertia.iloc[-1])
-chord = np.linspace(1, 0, len(inertia))
-elbow_k = int((chord - scaled_inertia).idxmax())
-ward_gaps = pd.Series({k: ward_tree[1-k, 2] - ward_tree[-k, 2] for k in K_VALUES})
+normalized_k = (inertia.index - inertia.index.min()) / (inertia.index.max() - inertia.index.min())
+chord_distance = (1 - normalized_k - scaled_inertia) / np.sqrt(2)
+elbow_k = int(chord_distance.idxmax())
+lower_height = pd.Series({k: ward_tree[-k, 2] for k in K_VALUES})
+upper_height = pd.Series({k: ward_tree[-(k - 1), 2] for k in K_VALUES})
+ward_gaps = upper_height - lower_height
 ward_gap_k = int(ward_gaps.idxmax())
 
+label_grids = {
+    METHODS[0]: {k: kmeans_grid[k].labels_ for k in K_VALUES},
+    METHODS[1]: ward_grid,
+}
 with threadpool_limits(limits=1):
     silhouettes = pd.DataFrame({
-        METHODS[0]: {k: silhouette_score(X, kmeans_grid[k].labels_) for k in K_VALUES},
-        METHODS[1]: {k: silhouette_score(X, ward_grid[k]) for k in K_VALUES},
+        method: {k: silhouette_score(X, labels) for k, labels in grid.items()}
+        for method, grid in label_grids.items()
     }).rename_axis("k")
 
 best_silhouette_k = silhouettes.idxmax().astype(int)
 print(f"Локоть K-means: k = {elbow_k}")
-print(f"Самый широкий интервал высоты у Уорда: k = {ward_gap_k}")
+print(f"Самый широкий интервал высоты у Уорда: k = {ward_gap_k}, "
+      f"от {lower_height[ward_gap_k]:.2f} до {upper_height[ward_gap_k]:.2f}")
 print("Максимум силуэта по методам:", best_silhouette_k.to_dict())
+
+selection = silhouettes.add_prefix("Силуэт · ")
+selection["До хорды · K-means"] = chord_distance
+selection["Мин. группа · K-means"] = [np.bincount(kmeans_grid[k].labels_).min() for k in K_VALUES]
+selection["Интервал высоты · Уорд"] = ward_gaps
+display(selection.round(3))
 
 fig, axes = plt.subplots(1, 2, figsize=(12, 4), layout="constrained")
 axes[0].plot(inertia.index, inertia, marker="o", color=COLORS[0])
+axes[0].plot(inertia.index[[0, -1]], inertia.iloc[[0, -1]], ":", color="0.5", label="Хорда")
 axes[0].axvline(elbow_k, ls="--", color="0.35", label=f"Локоть, k={elbow_k}")
 axes[0].set(title="Метод локтя для K-means", xlabel="Число кластеров k", ylabel="Инерция")
 axes[0].set_xticks(inertia.index)
@@ -210,7 +229,7 @@ plt.show()
 
 
 selected_k = elbow_k
-cut_height = (ward_tree[-selected_k, 2] + ward_tree[1-selected_k, 2]) / 2
+cut_height = (lower_height[selected_k] + upper_height[selected_k]) / 2
 fig, ax = plt.subplots(figsize=(11, 4.7), layout="constrained")
 dendrogram(
     ward_tree, truncate_mode="lastp", p=24, color_threshold=cut_height,
@@ -232,7 +251,7 @@ def quality(matrix, labels, reference):
             "DB ↓": davies_bouldin_score(matrix, labels),
             "Rand ↑": rand_score(reference, labels),
             "ARI ↑": adjusted_rand_score(reference, labels),
-            "Jaccard ↑": true_positive / (true_positive + false_positive + false_negative),
+            "Парный Jaccard ↑": true_positive / (true_positive + false_positive + false_negative),
         }
 
 
@@ -244,15 +263,40 @@ def order_by_color(labels):
 
 reference = sorts.loc[clean.index]
 partitions = {
-    METHODS[0]: order_by_color(kmeans_grid[selected_k].labels_),
-    METHODS[1]: order_by_color(ward_grid[selected_k]),
+    method: order_by_color(grid[selected_k]) for method, grid in label_grids.items()
 }
 metrics = pd.DataFrame.from_dict(
     {method: quality(X, labels, reference) for method, labels in partitions.items()}, orient="index",
 )
 display(metrics.rename_axis("Метод").round(3))
 print(f"ARI между двумя разбиениями: {adjusted_rand_score(*partitions.values()):.3f}")
-display(reference.value_counts().rename("Плодов в наборе после очистки").to_frame())
+print("Одни и те же плоды в разбиениях двух методов")
+display(pd.crosstab(
+    pd.Series(partitions[METHODS[0]], name=METHODS[0]),
+    pd.Series(partitions[METHODS[1]], name=METHODS[1]),
+))
+
+
+sort_sizes = reference.value_counts().rename("Плодов")
+sort_pairs = (sort_sizes * (sort_sizes - 1) // 2).rename("Пар одного сорта")
+display(pd.concat([sort_sizes, sort_pairs], axis=1))
+
+n_permutations = 1000
+permutation_rng = np.random.default_rng(SEED)
+null_scores = {method: [] for method in METHODS}
+for _ in range(n_permutations):
+    shuffled = permutation_rng.permutation(len(reference))
+    for method, labels in partitions.items():
+        null_scores[method].append(adjusted_rand_score(reference, labels[shuffled]))
+
+null_ari = pd.DataFrame(null_scores)
+baseline = pd.DataFrame({
+    "Наблюдаемый ARI": metrics["ARI ↑"],
+    "Средний случайный ARI": null_ari.mean(),
+    "Квантиль 2,5%": null_ari.quantile(0.025),
+    "Квантиль 97,5%": null_ari.quantile(0.975),
+}).rename_axis("Метод")
+display(baseline.round(5))
 
 
 cluster_centers = {}
@@ -287,8 +331,10 @@ for method, labels in partitions.items():
         scaler.inverse_transform(centers), index=cluster_ids, columns=clean.columns,
     ).rename_axis("Кластер")
     display(original_centers.loc[:, profile_columns].round(2))
-    print("Число плодов каждого сорта по кластерам")
-    display(pd.crosstab(pd.Series(labels, index=clean.index, name="Кластер"), reference))
+    print("Состав кластеров по сортам (число плодов и процент внутри кластера)")
+    composition = pd.crosstab(pd.Series(labels, index=clean.index, name="Кластер"), reference)
+    fractions = composition.div(composition.sum(axis=1), axis="index")
+    display(composition.astype(str) + " (" + fractions.map("{:.1%}".format) + ")")
 
 
 # Доля разброса признака, объясняемая различиями между центрами кластеров.
@@ -316,27 +362,74 @@ k_sensitivity = pd.DataFrame({
 k_sensitivity["Минимум объектов в кластере"] = k_sensitivity["Минимум объектов в кластере"].astype(int)
 display(k_sensitivity.round(3))
 
+external_k = int(k_sensitivity["ARI с сортами"].idxmax())
+external_labels = pd.Series(order_by_color(kmeans_grid[external_k].labels_), index=clean.index, name="Кластер")
+print(f"Состав групп при максимальном ARI с сортами, k={external_k}")
+display(pd.crosstab(external_labels, reference))
+
+
+def matched_counts(base_labels, new_labels, base_ids):
+    """Таблица переходов после сопоставления кластеров по максимуму совпадений."""
+    counts = pd.crosstab(np.asarray(base_labels), np.asarray(new_labels))
+    counts = counts.reindex(index=base_ids, fill_value=0)
+    rows, cols = linear_sum_assignment(counts.to_numpy(), maximize=True)
+    names = dict(zip(counts.columns[cols], counts.index[rows]))
+    return counts.rename(columns=names).reindex(columns=base_ids, fill_value=0).to_numpy()
+
+
+candidate_labels = {
+    (method, k): grid[k]
+    for method, grid in label_grids.items()
+    for k in sorted({selected_k, int(best_silhouette_k[method])})
+}
+cluster_ids = np.arange(1, selected_k + 1)
+pooled_counts = {method: np.zeros((selected_k, selected_k), dtype=int) for method in METHODS}
+stability_rows = []
+rng = np.random.default_rng(SEED)
+for repeat in range(1, 21):
+    subset = np.sort(rng.choice(len(clean), size=int(0.8 * len(clean)), replace=False))
+    sample = StandardScaler().fit_transform(clean.iloc[subset])
+    sample_tree = linkage(sample, method="ward")
+    for (method, k), full_labels in candidate_labels.items():
+        if method == METHODS[0]:
+            labels = fit_kmeans(sample, k).labels_
+        else:
+            labels = cut_tree(sample_tree, n_clusters=k).ravel()
+        with threadpool_limits(limits=1):
+            sample_silhouette = silhouette_score(sample, labels)
+        stability_rows.append({
+            "Повтор": repeat, "Метод": method, "k": k, "Силуэт": sample_silhouette,
+            "ARI": adjusted_rand_score(full_labels[subset], labels),
+        })
+        if k == selected_k:
+            pooled_counts[method] += matched_counts(partitions[method][subset], labels, cluster_ids)
+
+stability = pd.DataFrame(stability_rows)
+print("ARI с полным разбиением на тех же плодах за 20 повторов")
+display(stability.groupby(["Метод", "k"])["ARI"].agg(["mean", "std", "min", "max"]).rename(columns={
+    "mean": "Среднее", "std": "Ст. отклонение", "min": "Мин.", "max": "Макс.",
+}).round(3))
+
+km_samples = stability.loc[stability["Метод"].eq(METHODS[0])]
+sample_scores = km_samples.pivot(index="Повтор", columns="k", values="Силуэт")
+peak_k = int(best_silhouette_k[METHODS[0]])
+gain = sample_scores[peak_k] - sample_scores[selected_k]
+print(f"Силуэт K-means, разность S({peak_k}) − S({selected_k}) на одних и тех же подвыборках")
+print(f"Среднее {gain.mean():.4f}, диапазон от {gain.min():.4f} до {gain.max():.4f}. "
+      f"Положительная разность в {gain.gt(0).sum()} из {len(gain)} повторов.")
+
+for method, counts in pooled_counts.items():
+    transitions = pd.DataFrame(counts, index=cluster_ids, columns=cluster_ids)
+    transitions.index.name = "Кластер полного разбиения"
+    print(f"{method}, k={selected_k}. Назначения на подвыборках, % внутри исходной группы")
+    display(transitions.div(transitions.sum(axis=1), axis="index").mul(100).round(1))
+
 
 def partition(matrix, method, k):
     if method == METHODS[0]:
         return fit_kmeans(matrix, k).labels_
     return fit_ward(matrix, k)
 
-
-rng = np.random.default_rng(SEED)
-stability_rows = []
-for _ in range(20):
-    subset = np.sort(rng.choice(len(clean), size=int(0.8 * len(clean)), replace=False))
-    sample = StandardScaler().fit_transform(clean.iloc[subset])
-    stability_rows.append({
-        method: adjusted_rand_score(labels[subset], partition(sample, method, selected_k))
-        for method, labels in partitions.items()
-    })
-stability = pd.DataFrame(stability_rows)
-print("Устойчивость к изменению состава выборки (ARI, 20 повторов)")
-display(stability.agg(["mean", "std", "min", "max"]).T.rename(columns={
-    "mean": "Среднее", "std": "Ст. отклонение", "min": "Мин.", "max": "Макс.",
-}).round(3))
 
 reduced_columns = []
 for column in clean.columns:
@@ -347,17 +440,30 @@ print(", ".join(reduced_columns))
 
 X_raw = StandardScaler().fit_transform(raw)
 X_reduced = StandardScaler().fit_transform(clean[reduced_columns])
-condition_rows = []
+
+outlier_effects = []
+feature_effects = []
 for method, labels in partitions.items():
     raw_labels = partition(X_raw, method, selected_k)[(~extreme).to_numpy()]
-    reduced_labels = partition(X_reduced, method, selected_k)
-    condition_rows.append({
+    overlap = matched_counts(labels, raw_labels, cluster_ids)
+    changed = overlap.sum() - overlap.trace()
+    outlier_effects.append({
         "Метод": method,
-        "С выбросом · ARI с основным разбиением": adjusted_rand_score(labels, raw_labels),
-        "Меньше признаков · ARI с основным разбиением": adjusted_rand_score(labels, reduced_labels),
-        "Меньше признаков · ARI с сортами": adjusted_rand_score(reference, reduced_labels),
+        "ARI без/с выбросом": adjusted_rand_score(labels, raw_labels),
+        "Сменили кластер": changed,
+        "Доля, %": 100 * changed / len(labels),
     })
-display(pd.DataFrame(condition_rows).set_index("Метод").round(3))
+    reduced_labels = partition(X_reduced, method, selected_k)
+    feature_effects.append({
+        "Метод": method,
+        "ARI между 34 и 21 признаком": adjusted_rand_score(labels, reduced_labels),
+        "ARI с сортами · 34 признака": metrics.loc[method, "ARI ↑"],
+        "ARI с сортами · 21 признак": adjusted_rand_score(reference, reduced_labels),
+    })
+print(f"Влияние наблюдения № {raw.index[extreme].item()} на {len(clean)} общих плодах")
+display(pd.DataFrame(outlier_effects).set_index("Метод").round(3))
+print("Чувствительность к набору признаков")
+display(pd.DataFrame(feature_effects).set_index("Метод").round(3))
 
 
 pca = PCA(n_components=2, svd_solver="full")
